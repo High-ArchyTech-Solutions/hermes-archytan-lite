@@ -113,6 +113,9 @@ def _setup_argparse(parser) -> None:
     s.add_argument("--port", type=int, default=provision.DEFAULT_PORT, help="Local port for the gate")
     s.add_argument("--pull", action="store_true", help=f"Pull {provision.IMAGE} if it isn't present")
     s.add_argument("--new-policy", action="store_true", help="Replace an existing policy.json with the starter policy")
+    s.add_argument("--fetch-host", action="append", default=[], metavar="HOST",
+                   help="A host Hermes may fetch https pages from, such as docs.python.org; repeat for more. "
+                        "The starter policy allows none otherwise")
     subs.add_parser("status", help="Gate status and today's decisions")
     lg = subs.add_parser("log", help="Recent decisions")
     lg.add_argument("n", nargs="?", type=int, default=20)
@@ -152,6 +155,11 @@ def run_setup(plugin, data_dir: Path, args) -> int:
     style = paths.style_of(ws)
     if args.home and paths.style_of(args.home) != style:
         raise provision.SetupError(f"--home must be an absolute path in the workspace's style, got {args.home!r}")
+    hosts = list(args.fetch_host or [])
+    try:
+        fetch = [policy.fetch_resource(h).split("/", 1)[1] for h in hosts]
+    except ValueError as e:
+        raise provision.SetupError(f"--fetch-host: {e}") from None
 
     provision.require_docker()
     if not provision.image_present():
@@ -167,13 +175,25 @@ def run_setup(plugin, data_dir: Path, args) -> int:
     print(f"Gate public key: {pub}")
     token = provision.new_caller(layout, policy.ROLE)
     if args.new_policy or not layout.policy.exists():
-        layout.policy.write_text(policy.dumps(policy.starter(ws, style)), encoding="utf-8")
+        layout.policy.write_text(policy.dumps(policy.starter(ws, style, hosts)), encoding="utf-8")
         print(f"Wrote the starter policy to {layout.policy}")
+        if fetch:
+            print(f"  Hermes may fetch https pages from: {', '.join(dict.fromkeys(fetch))}")
+        else:
+            print("  Hermes may fetch pages from no host. Name the ones it needs with --fetch-host, "
+                  "or add them to the policy (see the README).")
     else:
         print(f"Kept your policy at {layout.policy}")
         if not policy.grants_pattern(layout.policy, policy.workspace_pattern(ws, style)):
             print(f"  Note: it doesn't grant {policy.workspace_pattern(ws, style)}. Edit it, or run setup "
                   "again with --new-policy to start from the starter policy for this workspace.")
+        if hosts:
+            print("  Note: --fetch-host only shapes a new starter policy. Add the hosts to the web.fetch "
+                  "grant in yours, or run setup again with --new-policy.")
+        if policy.grants_pattern(layout.policy, "https/*"):
+            print("  Note: it lets Hermes fetch from any https host (https/*). The gate checks only the host, "
+                  "so anything Hermes puts in a URL can reach any server. Grant the hosts it needs instead "
+                  "(https/docs.python.org) and run `hermes archytan reload`.")
     provision.lint(layout)
     provision.start(layout, args.port)
     url = f"http://127.0.0.1:{args.port}"

@@ -55,6 +55,7 @@ def test_programs_and_subcommands(live_gate):
     Check("file.read", "file", WORKSPACE + "/../etc/passwd"),   # not canonical
     Check("file.read", "file", WORKSPACE + "x/secret"),         # a sibling with the same prefix
     Check("web.fetch", "url", "http/example.com"),
+    Check("web.fetch", "url", "https/example.com"),           # no host is named by default
 ])
 def test_starter_policy_refuses(live_gate, check):
     assert not gate.decide([check], "hermes:test", live_gate.settings()).allowed
@@ -148,6 +149,18 @@ def test_policy_reload_changes_the_decision_and_the_signed_policy_hash(live_gate
 def test_chain_verifies_after_everything_above(live_gate):
     code, out = live_gate.verify()
     assert code == 0, out
+
+
+def test_a_named_fetch_host_is_the_only_one_allowed():
+    g = LiveGate(WORKSPACE, "posix", policy.starter(WORKSPACE, "posix", ["docs.python.org"])).start()
+    try:
+        s = g.settings()
+        assert gate.decide([Check("web.fetch", "url", "https/docs.python.org")], "hermes:test", s).allowed
+        for rid in ("https/example.com", "https/docs.python.org.example.com", "https/evil-docs.python.org",
+                    "http/docs.python.org", "https/docs.python.org:8443"):
+            assert not gate.decide([Check("web.fetch", "url", rid)], "hermes:test", s).allowed, rid
+    finally:
+        g.stop()
 
 
 def test_gate_without_capabilities_is_refused():
