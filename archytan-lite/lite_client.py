@@ -32,12 +32,16 @@ through one API.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import re
 import ssl
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -46,9 +50,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 __all__ = [
     "AuthorizeResult",
     "Capability",
+    "Hold",
     "RedeemResult",
     "authorize",
     "authorize_async",
+    "wait_for_hold",
+    "wait_for_hold_async",
     "redeem_capability",
     "redeem_capability_async",
     "verify_receipt",
@@ -102,10 +109,23 @@ class Capability:
 
 
 @dataclass(frozen=True)
+class Hold:
+    """A hold the gate has placed on an action until a person approves it."""
+
+    hold_id: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
 class AuthorizeResult:
     """The outcome of an authorization request.
 
-    ``allowed`` is the only field a caller should branch on.
+    ``allowed`` is the only field a caller should branch on. It is false for a
+    held action: ``held`` is true only for a verified HOLD (Archytan Lite 2.9),
+    which means a person must approve before anything can proceed, and then
+    ``hold`` and ``receipt`` (the HOLD receipt) are set. When an approved hold
+    is collected, ``allowed`` is true, ``receipt`` is the resolution receipt
+    (it names the approver) and ``hold_receipt`` is the HOLD receipt.
     """
 
     allowed: bool
@@ -113,6 +133,9 @@ class AuthorizeResult:
     trace_id: str | None = None
     receipt: Mapping[str, Any] | None = None
     capability: Capability | None = None
+    held: bool = False
+    hold: Hold | None = None
+    hold_receipt: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -360,7 +383,12 @@ def _decide_authorize(
 
     trace_id = body.get("trace_id")
 
-    # Every non-ALLOW path the gate has — bad token, unknown action,
+    # A 202 is the gate saying a person has to approve this first. It is never
+    # an allow: it comes back as a held denial, and only if it verifies.
+    if status == 202:
+        return _decide_hold(body, request, gate_public_key_hex)
+
+    # Every non-ALLOW path the gate has: bad token, unknown action,
     # disallowed role, malformed request, a genuine policy BLOCK, a
     # rate-limit — returns the same envelope shape. Trust the status
     # uniformly rather than branching on which failure it was.
@@ -376,9 +404,22 @@ def _decide_authorize(
     ):
         return AuthorizeResult(False, f"gate_denied: decision={body.get('decision')}", trace_id)
 
+    # A 200 that carries hold_receipt resolves a hold: its receipt names the
+    # approver, so it is verified against the HOLD receipt instead.
+    if "hold_receipt" in body:
+        return _decide_resolved_hold(body, request, gate_public_key_hex, expected_policy_sha256)
+
     invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"))
     if invalid:
         return AuthorizeResult(False, f"gate_denied: {invalid}", trace_id)
+
+    # The body's decision is not signed, the receipt's is. A genuine receipt
+    # that says HOLD (or BLOCK) must not be wearable as an ALLOW by relabelling
+    # the response around it.
+    if receipt.get("decision") != "ALLOW":
+        return AuthorizeResult(
+            False, f"gate_denied: receipt decision is {receipt.get('decision')!r}, not ALLOW", trace_id
+        )
 
     mismatch = receipt_mismatch(receipt, request, expected_policy_sha256)
     if mismatch:
@@ -386,16 +427,111 @@ def _decide_authorize(
             False, f"gate_denied: receipt does not match this request ({mismatch})", trace_id
         )
 
-    raw_capability = body.get("capability")
-    capability = None
-    if isinstance(raw_capability, dict) and raw_capability.get("token"):
-        capability = Capability(
-            token=raw_capability.get("token", ""),
-            cap_id=raw_capability.get("cap_id", ""),
-            expires_at=raw_capability.get("expires_at", ""),
+    return AuthorizeResult(True, "", trace_id, receipt, _parse_capability(body.get("capability")))
+
+
+def _parse_capability(raw: Any) -> Capability | None:
+    if isinstance(raw, dict) and raw.get("token"):
+        return Capability(
+            token=raw.get("token", ""),
+            cap_id=raw.get("cap_id", ""),
+            expires_at=raw.get("expires_at", ""),
+        )
+    return None
+
+
+def _decide_hold(body: dict[str, Any], request: Mapping[str, Any], gate_public_key_hex: str) -> AuthorizeResult:
+    """A 202 counts as a HOLD only if its receipt verifies under the caller's
+    own idempotency key, says HOLD, matches the request, and ``hold.hold_id``
+    is the receipt's own id. Anything else about a 202 is a plain refusal.
+
+    The pinned policy is never checked here: it applies to the resolution
+    receipt, and a HOLD receipt may predate a policy change.
+    """
+    trace_id = body.get("trace_id")
+
+    def refuse(why: str) -> AuthorizeResult:
+        return AuthorizeResult(
+            False, f"gate_denied: non-200 status 202 and the hold did not verify ({why})", trace_id
         )
 
-    return AuthorizeResult(True, "", trace_id, receipt, capability)
+    receipt = body.get("receipt")
+    if body.get("decision") != "HOLD" or not isinstance(receipt, dict):
+        return refuse("decision")
+    invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"))
+    if invalid:
+        return refuse(invalid)
+    if receipt.get("receipt_version") != 2 or _receipt_version(receipt) != 2:
+        return refuse("not a version 2 receipt")
+    if receipt.get("decision") != "HOLD":
+        return refuse("receipt decision is not HOLD")
+    mismatch = receipt_mismatch(receipt, request)
+    if mismatch:
+        return refuse(mismatch)
+    hold = body.get("hold")
+    if not isinstance(hold, dict):
+        return refuse("hold_id is not the receipt's id")
+    hold_id = hold.get("hold_id")
+    if not isinstance(hold_id, str) or hold_id == "" or hold_id != receipt.get("receipt_id"):
+        return refuse("hold_id is not the receipt's id")
+    expires_at = hold.get("expires_at")
+    if not isinstance(expires_at, str) or expires_at == "":
+        return refuse("hold has no expires_at")
+    return AuthorizeResult(
+        False, "held_for_approval", trace_id, receipt, None, True, Hold(hold_id, expires_at)
+    )
+
+
+def _decide_resolved_hold(
+    body: dict[str, Any],
+    request: Mapping[str, Any],
+    gate_public_key_hex: str,
+    expected_policy_sha256: str | None,
+) -> AuthorizeResult:
+    """A 200 that resolves a hold.
+
+    The resolution receipt names the approver, not the request, so the request
+    is checked against ``hold_receipt``, and the resolution is tied to it by
+    its signature: the gate signs it under the key ``"hold:" + hold_receipt
+    id``, so a resolution signed under the request's own key (or for any other
+    hold) does not verify.
+    """
+    trace_id = body.get("trace_id")
+
+    def deny(why: str) -> AuthorizeResult:
+        return AuthorizeResult(False, f"gate_denied: hold resolution refused ({why})", trace_id)
+
+    hold_receipt = body.get("hold_receipt")
+    receipt = body["receipt"]
+    if not isinstance(hold_receipt, dict):
+        return deny("hold_receipt is missing or malformed")
+    invalid = verify_receipt(hold_receipt, gate_public_key_hex, request.get("idempotency_key"))
+    if invalid:
+        return deny(f"hold_receipt: {invalid}")
+    if hold_receipt.get("receipt_version") != 2 or _receipt_version(hold_receipt) != 2:
+        return deny("hold_receipt is not a version 2 receipt")
+    if hold_receipt.get("decision") != "HOLD":
+        return deny("hold_receipt decision is not HOLD")
+    mismatch = receipt_mismatch(hold_receipt, request)
+    if mismatch:
+        return deny(f"hold_receipt does not match this request ({mismatch})")
+
+    invalid = verify_receipt(receipt, gate_public_key_hex, f"hold:{hold_receipt.get('receipt_id')}")
+    if invalid:
+        return deny(f"resolution receipt: {invalid}")
+    if receipt.get("receipt_version") != 2 or _receipt_version(receipt) != 2:
+        return deny("resolution receipt is not a version 2 receipt")
+    if receipt.get("decision") != "ALLOW":
+        return deny("resolution receipt decision is not ALLOW")
+    for name in ("action", "resource_type", "resource_id", "resource_tenant_id"):
+        if receipt.get(name) != hold_receipt.get(name):
+            return deny(f"resolution receipt {name} differs from its hold_receipt")
+    if expected_policy_sha256 and receipt.get("policy_sha256") != expected_policy_sha256:
+        return deny("resolution receipt was decided under a different policy than expected_policy_sha256")
+    capability = _parse_capability(body.get("capability"))
+    if capability is None:
+        return deny("no capability")
+    return AuthorizeResult(True, "", trace_id, receipt, capability, False, None, hold_receipt)
 
 
 def _decide_redeem(status: int, body: Any) -> RedeemResult:
@@ -632,3 +768,139 @@ def _json_or_none(response: httpx.Response) -> Any:
         return response.json()
     except ValueError:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Waiting for a hold
+# ---------------------------------------------------------------------------
+
+DEFAULT_MAX_WAIT_SECONDS = 60.0
+DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+# How long past a hold's expires_at a waiter keeps looking, for clock skew.
+HOLD_GRACE_SECONDS = 2.0
+
+
+def _hold_deadline(started: float, max_wait: float, expires_at: str) -> float:
+    """The earlier of the caller's own limit and the hold's expiry plus grace,
+    on the ``time.monotonic`` clock."""
+    deadline = started + max_wait
+    try:
+        # The gate writes up to 9 fractional digits; older Pythons read 3 or 6.
+        text = re.sub(r"(\.\d{6})\d+", r"\1", expires_at.replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(text).timestamp()
+    except (ValueError, AttributeError):
+        return deadline
+    return min(deadline, time.monotonic() + (expires - time.time()) + HOLD_GRACE_SECONDS)
+
+
+def _hold_state(response: httpx.Response) -> str | None:
+    """The hold's state from a poll, or ``None`` when the poll failed or said
+    something unusable."""
+    if response.status_code != 200:
+        return None
+    body = _json_or_none(response)
+    state = body.get("state") if isinstance(body, dict) else None
+    return state if isinstance(state, str) and state else None
+
+
+def _hold_outcome(first: AuthorizeResult, final: AuthorizeResult, state: str | None) -> AuthorizeResult:
+    """Word the end of a wait. A verified approval is returned as is. A hold
+    still open at the deadline stays held and denied, and says nobody
+    answered; so does one the gate expired. Any other denial keeps the gate's
+    own answer."""
+    if final.allowed:
+        return final
+    if final.held:
+        return replace(final, reason="hold_timeout: nobody answered in time, the action stays denied")
+    if state == "expired":
+        return replace(
+            final,
+            hold=first.hold,
+            reason=f"hold_expired: nobody answered in time, the action stays denied ({final.reason})",
+        )
+    return replace(final, hold=first.hold)
+
+
+def wait_for_hold(
+    *,
+    max_wait: float = DEFAULT_MAX_WAIT_SECONDS,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    url: str,
+    token: str,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    traceparent: str | None = None,
+    **authorize_args: Any,
+) -> AuthorizeResult:
+    """Authorize, and when the gate answers HOLD wait for a person to decide.
+
+    Takes the same arguments as :func:`authorize` plus ``max_wait`` (seconds,
+    default 60) and ``poll_interval`` (seconds, default 2). It authorizes; if
+    the result is held it polls ``GET /v1/holds/{id}`` with your token until
+    the hold is no longer open or the deadline passes (the earlier of
+    ``max_wait`` and the hold's ``expires_at`` plus two seconds), then repeats
+    the authorize call once to collect and returns that result. A failed poll
+    is tried again until the deadline. Never raises for gate behavior, and
+    ``allowed`` is true only for a verified approval carrying a capability.
+    The capability's own lifetime starts at collection, so redeem it right
+    away.
+    """
+    args = dict(url=url, token=token, timeout=timeout, traceparent=traceparent, **authorize_args)
+    first = authorize(**args)
+    if not first.held:
+        return first
+
+    deadline = _hold_deadline(time.monotonic(), max_wait, first.hold.expires_at)
+    poll_url = f"{url}/v1/holds/{quote(first.hold.hold_id, safe='')}"
+    state: str | None = None
+    while True:
+        try:
+            response = httpx.get(
+                poll_url, headers=_headers(token, traceparent), timeout=timeout, verify=_tls_context()
+            )
+            state = _hold_state(response)
+        except httpx.HTTPError:
+            state = None
+        if state is not None and state != "open":
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(poll_interval, left))
+
+    return _hold_outcome(first, authorize(**args), state)
+
+
+async def wait_for_hold_async(
+    *,
+    max_wait: float = DEFAULT_MAX_WAIT_SECONDS,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    url: str,
+    token: str,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    traceparent: str | None = None,
+    **authorize_args: Any,
+) -> AuthorizeResult:
+    """Async form of :func:`wait_for_hold`, with identical decision logic."""
+    args = dict(url=url, token=token, timeout=timeout, traceparent=traceparent, **authorize_args)
+    first = await authorize_async(**args)
+    if not first.held:
+        return first
+
+    deadline = _hold_deadline(time.monotonic(), max_wait, first.hold.expires_at)
+    poll_url = f"{url}/v1/holds/{quote(first.hold.hold_id, safe='')}"
+    state: str | None = None
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=timeout, verify=_tls_context()) as client:
+                response = await client.get(poll_url, headers=_headers(token, traceparent))
+            state = _hold_state(response)
+        except httpx.HTTPError:
+            state = None
+        if state is not None and state != "open":
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        await asyncio.sleep(min(poll_interval, left))
+
+    return _hold_outcome(first, await authorize_async(**args), state)

@@ -14,9 +14,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-IMAGE_VERSION = "2.7.3"
+IMAGE_VERSION = "2.9.0"
 IMAGE = ("ghcr.io/high-archytech-solutions/archytan-lite@sha256:"
-         "699cc1b1f2a4e40d94d095e7256e0fac3d94bddd8f5672c9750f9b4b7ece64e9")
+         "0f39703831ccedc467e09b1cb30a1dc47394bcc1fe440c2f066d7368d36e2111")
 CONTAINER = "archytan-hermes"
 VOLUME = "archytan-hermes-data"
 DEFAULT_PORT = 8431
