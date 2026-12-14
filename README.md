@@ -58,8 +58,8 @@ You need Hermes 0.22.6 or later and Docker.
 # 1. Install and enable the plugin
 hermes plugins install High-ArchyTech-Solutions/hermes-archytan-lite/archytan-lite --enable
 
-# 2. Pull the gate image yourself (Archytan Lite 2.9.0, pinned by digest)
-docker pull ghcr.io/high-archytech-solutions/archytan-lite@sha256:0f39703831ccedc467e09b1cb30a1dc47394bcc1fe440c2f066d7368d36e2111
+# 2. Pull the gate image yourself (Archytan Lite 2.11.0, pinned by digest)
+docker pull ghcr.io/high-archytech-solutions/archytan-lite@sha256:edfde8d6457da01f0ed7f8fbc1b1be6e4fd537759234df6149a3c1950449752b
 
 # 3. Start the gate for one project folder
 hermes archytan setup --workspace /path/to/your/project
@@ -236,8 +236,8 @@ Be clear about these before relying on it:
   free to run under its
   [Community license](https://github.com/High-ArchyTech-Solutions/archytan-lite-community/blob/main/ARCHYTAN-LITE-LICENSE.txt).
   It runs from the image
-  `ghcr.io/high-archytech-solutions/archytan-lite@sha256:0f39703831ccedc467e09b1cb30a1dc47394bcc1fe440c2f066d7368d36e2111`
-  (2.9.0, linux/amd64 and linux/arm64), which the plugin never pulls on its
+  `ghcr.io/high-archytech-solutions/archytan-lite@sha256:edfde8d6457da01f0ed7f8fbc1b1be6e4fd537759234df6149a3c1950449752b`
+  (2.11.0, linux/amd64 and linux/arm64), which the plugin never pulls on its
   own: you pull it, or pass `--pull` to setup. Its public home, release
   notes and schemas are
   [archytan-lite-community](https://github.com/High-ArchyTech-Solutions/archytan-lite-community).
@@ -266,7 +266,7 @@ Be clear about these before relying on it:
 ## Tests
 
 ```sh
-python -m venv .venv && .venv/bin/pip install "archytan-lite==2.2.0" pytest
+python -m venv .venv && .venv/bin/pip install "archytan-lite==2.3.0" pytest
 .venv/bin/python -m pytest tests
 ```
 
@@ -286,6 +286,6 @@ with `scripts/test-in-hermes.sh /path/to/hermes-agent`.
 MIT. The plugin calls the gate through the
 [official Python client](https://pypi.org/project/archytan-lite/), also MIT
 and by the same authors. `archytan-lite/lite_client.py` is that client's
-2.2.0 `client.py` copied byte for byte (a test holds it to the published
+2.3.0 `client.py` copied byte for byte (a test holds it to the published
 file), so installing the plugin has no Python dependencies to resolve: the
 client needs only `httpx` and `cryptography`, which Hermes already ships.

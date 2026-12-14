@@ -7,7 +7,7 @@ tool runs. The client treats anything other than a verified ALLOW that
 matches the request as a denial (a timeout, a refused connection, a bad
 signature, a receipt for some other request), and so does this module.
 
-lite_client.py is that client (archytan-lite 2.2.0 on PyPI, MIT, by the
+lite_client.py is that client (archytan-lite 2.3.0 on PyPI, MIT, by the
 same authors) copied byte for byte, so the plugin installs with nothing to
 resolve; tests/test_vendored_client.py holds it to the published file. It
 needs only httpx and cryptography, which Hermes already ships.

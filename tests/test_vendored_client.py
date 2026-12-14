@@ -7,11 +7,11 @@ import pytest
 
 from conftest import PLUGIN_DIR
 
-# archytan_lite/client.py in archytan-lite 2.2.0 on PyPI.
-PUBLISHED_SHA256 = "7c8f7c79b8e91985f14314aa5b3e9fe6475746b71ce1a21b58660215cf42b33a"
+# archytan_lite/client.py in archytan-lite 2.3.0 on PyPI.
+PUBLISHED_SHA256 = "d064fcb56a28b2800e5eb670bb79f5637fbf5f73b6eca716947bd63a2ab6f936"
 
 
-def test_vendored_client_is_the_published_2_2_0_file():
+def test_vendored_client_is_the_published_2_3_0_file():
     data = (PLUGIN_DIR / "lite_client.py").read_bytes()
     assert hashlib.sha256(data).hexdigest() == PUBLISHED_SHA256
 

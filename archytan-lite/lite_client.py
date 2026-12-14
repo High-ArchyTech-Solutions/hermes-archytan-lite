@@ -45,6 +45,7 @@ from urllib.parse import quote
 
 import httpx
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 __all__ = [
@@ -64,6 +65,8 @@ __all__ = [
     "receipt_mismatch",
     "RECEIPT_TAG",
     "RECEIPT_TAG_V2",
+    "RECEIPT_TAG_V3",
+    "PQ_ALGORITHM",
 ]
 
 # The domain-separation tag the gate signs receipts under. A signature made
@@ -72,9 +75,19 @@ __all__ = [
 RECEIPT_TAG = b"ARCHYTAN_LITE_RECEIPT_V1:"
 # The tag a version 2 receipt is signed under (Archytan Lite 2.4 and later).
 RECEIPT_TAG_V2 = b"ARCHYTAN_LITE_RECEIPT_V2:"
+# The tag a version 3 (hybrid Ed25519 + ML-DSA-87) receipt is signed under.
+# Both of its signatures cover this tag plus the 32 bytes of the intent hash.
+RECEIPT_TAG_V3 = b"ARCHYTAN_LITE_RECEIPT_V3:"
+# The only post-quantum algorithm a version 3 receipt may name.
+PQ_ALGORITHM = "ml-dsa-87"
+_PQ_SIGNATURE_BYTES = 4627
+_ED25519_SIGNATURE_BYTES = 64
+_LOWER_HEX = re.compile(r"[0-9a-f]*")
 
 # The fields only a version 2 receipt carries. A v1 receipt that carries any
 # of them has been added to: its signature covers none.
+_V3_ONLY_FIELDS = ("pq_algorithm", "pq_signature")
+
 _V2_ONLY_FIELDS = (
     "receipt_version", "caller_id", "resource_tenant_id", "policy_sha256",
     "callers_sha256", "mode", "observe_override", "otel_trace_id", "created_at",
@@ -83,13 +96,34 @@ _V2_ONLY_FIELDS = (
 
 def _receipt_version(receipt: Mapping[str, Any]) -> int | None:
     """1 for a receipt with no version field (v1 receipts never have one), 2
-    when it says so, ``None`` for anything else."""
+    or 3 when it says so, ``None`` for anything else. A receipt below version 3
+    that carries ``pq_algorithm`` or ``pq_signature`` has been added to, since
+    its signature covers neither, and gets ``None``."""
     if not isinstance(receipt, Mapping):
         return None
     if "receipt_version" not in receipt:
-        return None if any(f in receipt for f in _V2_ONLY_FIELDS) else 1
+        if any(f in receipt for f in _V2_ONLY_FIELDS) or any(f in receipt for f in _V3_ONLY_FIELDS):
+            return None
+        return 1
     v = receipt["receipt_version"]
-    return 2 if type(v) is int and v == 2 else None
+    if type(v) is not int:
+        return None
+    if v == 3:
+        return 3
+    if v == 2 and not any(f in receipt for f in _V3_ONLY_FIELDS):
+        return 2
+    return None
+
+
+def _load_mldsa() -> Any:
+    """The ``cryptography`` ML-DSA module, or ``None`` when the installed
+    cryptography has none. Looked up on first use, never at import, so a
+    cryptography without ML-DSA only affects version 3 receipts."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:
+        return None
+    return mldsa if hasattr(mldsa, "MLDSA87PublicKey") else None
 
 DEFAULT_TIMEOUT_SECONDS = 2.0
 
@@ -156,8 +190,83 @@ class RedeemResult:
 # ---------------------------------------------------------------------------
 
 
-def verify_receipt_signature(receipt: Mapping[str, Any], gate_public_key_hex: str) -> bool:
-    """Verify only a receipt's Ed25519 signature over its ``intent_hash``.
+def _signature_problem(
+    receipt: Mapping[str, Any], gate_public_key_hex: str, pq_public_key: str | None
+) -> str | None:
+    """Why the receipt's signature or signatures do not verify, or ``None``
+    when they all do. A version 3 receipt needs both, and a doubt about either
+    refuses it."""
+    try:
+        version = _receipt_version(receipt)
+        if version is None:
+            return "receipt version is not one this client accepts"
+        if version == 3:
+            return _v3_signature_problem(receipt, gate_public_key_hex, pq_public_key)
+        tag = RECEIPT_TAG_V2 if version == 2 else RECEIPT_TAG
+        intent_hash = receipt["intent_hash"]
+        signature = receipt["signature"]
+        public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(gate_public_key_hex))
+        public_key.verify(bytes.fromhex(signature), tag + bytes.fromhex(intent_hash))
+        return None
+    except (InvalidSignature, KeyError, ValueError, TypeError):
+        return "receipt signature did not verify against gate_public_key_hex"
+
+
+def _strict_hex(value: Any, nbytes: int) -> bytes | None:
+    if not isinstance(value, str) or len(value) != nbytes * 2 or not _LOWER_HEX.fullmatch(value):
+        return None
+    return bytes.fromhex(value)
+
+
+def _v3_signature_problem(
+    receipt: Mapping[str, Any], gate_public_key_hex: str, pq_public_key: str | None
+) -> str | None:
+    if receipt.get("pq_algorithm") != PQ_ALGORITHM:
+        return f"pq_algorithm must be {PQ_ALGORITHM!r}"
+    if not isinstance(pq_public_key, str) or not pq_public_key.strip():
+        return (
+            "the gate signs version 3 receipts and its ML-DSA public key is needed to "
+            "verify them; pass pq_public_key"
+        )
+    mldsa = _load_mldsa()
+    if mldsa is None:
+        return (
+            "the installed cryptography has no ML-DSA support, which version 3 receipts "
+            "need; install a newer cryptography that has ML-DSA"
+        )
+    intent_hash = _strict_hex(receipt.get("intent_hash"), 32)
+    ed_signature = _strict_hex(receipt.get("signature"), _ED25519_SIGNATURE_BYTES)
+    pq_signature = _strict_hex(receipt.get("pq_signature"), _PQ_SIGNATURE_BYTES)
+    if intent_hash is None or ed_signature is None or pq_signature is None:
+        return "version 3 receipt has a malformed intent_hash, signature or pq_signature"
+    message = RECEIPT_TAG_V3 + intent_hash
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(gate_public_key_hex)).verify(ed_signature, message)
+    except (InvalidSignature, ValueError, TypeError):
+        return "receipt signature did not verify against gate_public_key_hex"
+    try:
+        key = serialization.load_pem_public_key(pq_public_key.encode("utf-8"))
+        if not isinstance(key, mldsa.MLDSA87PublicKey) or isinstance(
+            key, (getattr(mldsa, "MLDSA44PublicKey", ()), getattr(mldsa, "MLDSA65PublicKey", ()))
+        ):
+            return "pq_public_key is not an ML-DSA-87 public key"
+        key.verify(pq_signature, message)
+    except InvalidSignature:
+        return "receipt pq_signature did not verify against pq_public_key"
+    except Exception:  # noqa: BLE001 - any doubt about the PQ check refuses the receipt
+        return "pq_public_key could not be used to verify the receipt"
+    return None
+
+
+def verify_receipt_signature(
+    receipt: Mapping[str, Any], gate_public_key_hex: str, pq_public_key: str | None = None
+) -> bool:
+    """Verify a receipt's signature over its ``intent_hash``.
+
+    A v1 or v2 receipt has one Ed25519 signature. A v3 receipt has two, the
+    Ed25519 one and an ML-DSA-87 one, and passes only when both verify;
+    ``pq_public_key`` (a PEM string) is needed for the second, and without it
+    the receipt is refused.
 
     On its own this does not prove the receipt's fields are the ones that were
     signed; use ``verify_receipt`` for that. Returns ``False`` on malformed
@@ -165,18 +274,7 @@ def verify_receipt_signature(receipt: Mapping[str, Any], gate_public_key_hex: st
     whether to trust something; handing it an exception to catch invites a bare
     ``except`` that swallows the answer.
     """
-    try:
-        version = _receipt_version(receipt)
-        if version is None:
-            return False
-        tag = RECEIPT_TAG_V2 if version == 2 else RECEIPT_TAG
-        intent_hash = receipt["intent_hash"]
-        signature = receipt["signature"]
-        public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(gate_public_key_hex))
-        public_key.verify(bytes.fromhex(signature), tag + bytes.fromhex(intent_hash))
-        return True
-    except (InvalidSignature, KeyError, ValueError, TypeError):
-        return False
+    return _signature_problem(receipt, gate_public_key_hex, pq_public_key) is None
 
 
 _HEX = "0123456789abcdef"
@@ -247,8 +345,8 @@ def compute_intent_hash(receipt: Mapping[str, Any], idempotency_key: str) -> str
     version = _receipt_version(receipt)
     if version is None:
         return None
-    if version == 2:
-        return _compute_intent_hash_v2(receipt, idempotency_key)
+    if version in (2, 3):
+        return _compute_intent_hash_v2(receipt, idempotency_key, version)
     parts = []
     for name in _INTENT_FIELDS:
         value = receipt.get(name)
@@ -266,8 +364,12 @@ def compute_intent_hash(receipt: Mapping[str, Any], idempotency_key: str) -> str
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _compute_intent_hash_v2(receipt: Mapping[str, Any], idempotency_key: str) -> str | None:
-    parts = ['"receipt_version":2']
+def _compute_intent_hash_v2(receipt: Mapping[str, Any], idempotency_key: str, version: int = 2) -> str | None:
+    """The v2 payload, or for ``version`` 3 the same payload with
+    ``receipt_version`` 3 and ``"pq_algorithm":"ml-dsa-87"`` appended."""
+    if version == 3 and receipt.get("pq_algorithm") != PQ_ALGORITHM:
+        return None
+    parts = [f'"receipt_version":{version}']
     for name, kind in _INTENT_FIELDS_V2:
         if kind is None:
             encoded = _go_json_string(idempotency_key)
@@ -284,25 +386,32 @@ def _compute_intent_hash_v2(receipt: Mapping[str, Any], idempotency_key: str) ->
         if encoded is None:
             return None
         parts.append(f'"{name}":{encoded}')
+    if version == 3:
+        parts.append(f'"pq_algorithm":"{PQ_ALGORITHM}"')
     canonical = "{" + ",".join(parts) + "}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def verify_receipt(receipt: Mapping[str, Any], gate_public_key_hex: str, idempotency_key: str) -> str | None:
+def verify_receipt(
+    receipt: Mapping[str, Any],
+    gate_public_key_hex: str,
+    idempotency_key: str,
+    pq_public_key: str | None = None,
+) -> str | None:
     """Full receipt check.
 
     The receipt's fields plus the idempotency key the caller sent must hash to
     its ``intent_hash``, and that hash must carry a valid signature from the
-    gate. Returns ``None`` when genuine, otherwise the reason it is not.
+    gate. A version 3 receipt also needs ``pq_public_key`` (the gate's ML-DSA-87
+    public key, PEM) and passes only when both signatures verify. Returns
+    ``None`` when genuine, otherwise the reason it is not.
     """
     recomputed = compute_intent_hash(receipt, idempotency_key)
     if recomputed is None:
         return "receipt fields are missing or not encodable"
     if recomputed != receipt.get("intent_hash"):
         return "receipt fields do not hash to its intent_hash"
-    if not verify_receipt_signature(receipt, gate_public_key_hex):
-        return "receipt signature did not verify against gate_public_key_hex"
-    return None
+    return _signature_problem(receipt, gate_public_key_hex, pq_public_key)
 
 
 def receipt_mismatch(
@@ -347,7 +456,7 @@ def receipt_mismatch(
     if requested_role:
         checks.append(("actor_role", receipt.get("actor_role"), requested_role))
 
-    is_v2 = receipt.get("receipt_version") == 2
+    is_v2 = _receipt_version(receipt) in (2, 3)
     requested_tenant = resource.get("tenant_id")
     if requested_tenant:
         checks.append(("resource_tenant_id", receipt.get("resource_tenant_id") if is_v2 else None, requested_tenant))
@@ -377,6 +486,7 @@ def _decide_authorize(
     request: Mapping[str, Any],
     gate_public_key_hex: str,
     expected_policy_sha256: str | None = None,
+    pq_public_key: str | None = None,
 ) -> AuthorizeResult:
     if not isinstance(body, dict):
         return AuthorizeResult(False, "gate_denied: response body was not a JSON object")
@@ -386,7 +496,7 @@ def _decide_authorize(
     # A 202 is the gate saying a person has to approve this first. It is never
     # an allow: it comes back as a held denial, and only if it verifies.
     if status == 202:
-        return _decide_hold(body, request, gate_public_key_hex)
+        return _decide_hold(body, request, gate_public_key_hex, pq_public_key)
 
     # Every non-ALLOW path the gate has: bad token, unknown action,
     # disallowed role, malformed request, a genuine policy BLOCK, a
@@ -407,9 +517,9 @@ def _decide_authorize(
     # A 200 that carries hold_receipt resolves a hold: its receipt names the
     # approver, so it is verified against the HOLD receipt instead.
     if "hold_receipt" in body:
-        return _decide_resolved_hold(body, request, gate_public_key_hex, expected_policy_sha256)
+        return _decide_resolved_hold(body, request, gate_public_key_hex, expected_policy_sha256, pq_public_key)
 
-    invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"))
+    invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"), pq_public_key)
     if invalid:
         return AuthorizeResult(False, f"gate_denied: {invalid}", trace_id)
 
@@ -440,7 +550,12 @@ def _parse_capability(raw: Any) -> Capability | None:
     return None
 
 
-def _decide_hold(body: dict[str, Any], request: Mapping[str, Any], gate_public_key_hex: str) -> AuthorizeResult:
+def _decide_hold(
+    body: dict[str, Any],
+    request: Mapping[str, Any],
+    gate_public_key_hex: str,
+    pq_public_key: str | None = None,
+) -> AuthorizeResult:
     """A 202 counts as a HOLD only if its receipt verifies under the caller's
     own idempotency key, says HOLD, matches the request, and ``hold.hold_id``
     is the receipt's own id. Anything else about a 202 is a plain refusal.
@@ -458,11 +573,11 @@ def _decide_hold(body: dict[str, Any], request: Mapping[str, Any], gate_public_k
     receipt = body.get("receipt")
     if body.get("decision") != "HOLD" or not isinstance(receipt, dict):
         return refuse("decision")
-    invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"))
+    invalid = verify_receipt(receipt, gate_public_key_hex, request.get("idempotency_key"), pq_public_key)
     if invalid:
         return refuse(invalid)
-    if receipt.get("receipt_version") != 2 or _receipt_version(receipt) != 2:
-        return refuse("not a version 2 receipt")
+    if _receipt_version(receipt) not in (2, 3):
+        return refuse("not a version 2 or 3 receipt")
     if receipt.get("decision") != "HOLD":
         return refuse("receipt decision is not HOLD")
     mismatch = receipt_mismatch(receipt, request)
@@ -487,6 +602,7 @@ def _decide_resolved_hold(
     request: Mapping[str, Any],
     gate_public_key_hex: str,
     expected_policy_sha256: str | None,
+    pq_public_key: str | None = None,
 ) -> AuthorizeResult:
     """A 200 that resolves a hold.
 
@@ -505,22 +621,24 @@ def _decide_resolved_hold(
     receipt = body["receipt"]
     if not isinstance(hold_receipt, dict):
         return deny("hold_receipt is missing or malformed")
-    invalid = verify_receipt(hold_receipt, gate_public_key_hex, request.get("idempotency_key"))
+    invalid = verify_receipt(hold_receipt, gate_public_key_hex, request.get("idempotency_key"), pq_public_key)
     if invalid:
         return deny(f"hold_receipt: {invalid}")
-    if hold_receipt.get("receipt_version") != 2 or _receipt_version(hold_receipt) != 2:
-        return deny("hold_receipt is not a version 2 receipt")
+    if _receipt_version(hold_receipt) not in (2, 3):
+        return deny("hold_receipt is not a version 2 or 3 receipt")
     if hold_receipt.get("decision") != "HOLD":
         return deny("hold_receipt decision is not HOLD")
     mismatch = receipt_mismatch(hold_receipt, request)
     if mismatch:
         return deny(f"hold_receipt does not match this request ({mismatch})")
 
-    invalid = verify_receipt(receipt, gate_public_key_hex, f"hold:{hold_receipt.get('receipt_id')}")
+    invalid = verify_receipt(
+        receipt, gate_public_key_hex, f"hold:{hold_receipt.get('receipt_id')}", pq_public_key
+    )
     if invalid:
         return deny(f"resolution receipt: {invalid}")
-    if receipt.get("receipt_version") != 2 or _receipt_version(receipt) != 2:
-        return deny("resolution receipt is not a version 2 receipt")
+    if _receipt_version(receipt) not in (2, 3):
+        return deny("resolution receipt is not a version 2 or 3 receipt")
     if receipt.get("decision") != "ALLOW":
         return deny("resolution receipt decision is not ALLOW")
     for name in ("action", "resource_type", "resource_id", "resource_tenant_id"):
@@ -593,6 +711,7 @@ def authorize(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     traceparent: str | None = None,
     expected_policy_sha256: str | None = None,
+    pq_public_key: str | None = None,
 ) -> AuthorizeResult:
     """Ask the gate whether an action may be performed.
 
@@ -610,6 +729,11 @@ def authorize(
     ``expected_policy_sha256``, when given, accepts an ALLOW only if its v2
     receipt says the gate decided under exactly that policy file; a v1
     receipt, which records no policy, is refused.
+
+    ``pq_public_key`` is the gate's ML-DSA-87 public key as a PEM string. It is
+    needed only for version 3 (hybrid) receipts, which a gate mints when run
+    with ``ARCHYTAN_LITE_RECEIPT_VERSION=3``; a v3 receipt without it, or on a
+    ``cryptography`` with no ML-DSA, is refused.
     """
     if not gate_public_key_hex:
         # Fail closed on misconfiguration too. Without the key nothing below
@@ -633,7 +757,12 @@ def authorize(
         return AuthorizeResult(False, f"gate_unreachable: {exc}")
 
     return _decide_authorize(
-        response.status_code, _json_or_none(response), request, gate_public_key_hex, expected_policy_sha256
+        response.status_code,
+        _json_or_none(response),
+        request,
+        gate_public_key_hex,
+        expected_policy_sha256,
+        pq_public_key,
     )
 
 
@@ -649,6 +778,7 @@ async def authorize_async(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     traceparent: str | None = None,
     expected_policy_sha256: str | None = None,
+    pq_public_key: str | None = None,
 ) -> AuthorizeResult:
     """Async form of :func:`authorize`, with identical decision logic."""
     if not gate_public_key_hex:
@@ -665,7 +795,12 @@ async def authorize_async(
         return AuthorizeResult(False, f"gate_unreachable: {exc}")
 
     return _decide_authorize(
-        response.status_code, _json_or_none(response), request, gate_public_key_hex, expected_policy_sha256
+        response.status_code,
+        _json_or_none(response),
+        request,
+        gate_public_key_hex,
+        expected_policy_sha256,
+        pq_public_key,
     )
 
 
